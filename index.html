@@ -636,6 +636,7 @@ function getKUnit(){ return el('globalUnit')?.value||'m/s'; }
 function getDsUnit(ds){ return el(`rvUnit_${ds.id}`)?.value||ds.rvUnit||'m/s'; }
 
 function jdToIso(jd){ if(!isFinite(jd)||jd<1) return '—'; return new Date((jd-2440587.5)*86400000).toISOString().slice(0,19).replace('T',' '); }
+const isoToJd=isoStr=>new Date(isoStr).getTime()/86400000+2440587.5; // inverse of jdToIso
 
 function tOmegaLabel(){ const b=getGlobalBJD0()?'− BJD0 ':''; return `<em>t</em><sub><em>ω</em></sub> ${b}[days]`; }
 // Refreshes every parameter label whenever something it depends on changes (RV unit for
