@@ -2519,6 +2519,55 @@ function negLogLikeGradient(full,flags,freeScales,dd){
     return g;
 }
 
+// Returns the per-point weighted residual (res/sigma), concatenated across all
+// datasets in the same order used elsewhere. This is the building block for the
+// Gauss-Newton Hessian approximation below.
+function computeWeightedResiduals(full,dd){
+    const jOff=jitterOffset(),out=[];
+    dd.forEach(({ts,rvs,errs,dsIdx})=>{
+        const s=Math.max(0,full[jOff+dsIdx]||0);
+        ts.forEach((t,i)=>{
+            const res=rvs[i]-rvModelP(t,full,dsIdx);
+            const sig2=Math.max(errs[i]**2+s,1e-20);
+            out.push(res/Math.sqrt(sig2));
+        });
+    });
+    return out;
+}
+// Gauss-Newton approximation H ~= J^T J, where J is the Jacobian of the weighted
+// residuals w.r.t. the free parameters. This is the standard, much cheaper
+// alternative to a full finite-difference Hessian for least-squares-like problems:
+// building J costs O(nFree) model evaluations (one parameter perturbed at a time,
+// like the gradient), and J^T J itself is pure arithmetic (no further model
+// evaluations) - versus the O(nFree^2) model evaluations the exact finite-difference
+// Hessian needs for its cross (off-diagonal) terms. Used only inside the LM loop,
+// where speed matters far more than the small accuracy loss from neglecting the
+// curvature of the log(sigma^2) jitter term. The exact Hessian (below) is still used
+// once, after the fit converges, for the actual uncertainty estimates.
+function negLogLikeGaussNewtonHessian(full,flags,freeScales,dd){
+    const EPS13=Math.pow(2.22e-16,1/3);
+    const freeIdx=[]; for(let j=0;j<full.length;j++) if(flags[j]) freeIdx.push(j);
+    const nFree=freeIdx.length,n=dd.reduce((s,d)=>s+d.ts.length,0);
+    const J=Array.from({length:nFree},()=>new Float64Array(n));
+    freeIdx.forEach((j,fi)=>{
+        const h=Math.max(freeScales[fi]*EPS13,1e-10);
+        const pf=clampFull([...full]); pf[j]+=h;
+        const pb=clampFull([...full]); pb[j]-=h;
+        const hEff=(pf[j]-pb[j])/2||h;
+        const rf=computeWeightedResiduals(pf,dd),rb=computeWeightedResiduals(pb,dd);
+        for(let i=0;i<n;i++) J[fi][i]=(rf[i]-rb[i])/(2*hEff);
+    });
+    const H=Array.from({length:nFree},()=>new Float64Array(nFree));
+    for(let a=0;a<nFree;a++){
+        const Ja=J[a];
+        for(let b=a;b<nFree;b++){
+            const Jb=J[b]; let sum=0;
+            for(let i=0;i<n;i++) sum+=Ja[i]*Jb[i];
+            H[a][b]=H[b][a]=sum;
+        }
+    }
+    return H;
+}
 function negLogLikeHessian(full,flags,freeScales,dd){
     const EPS14=Math.pow(2.22e-16,0.25);
     const freeIdx=[]; for(let j=0;j<full.length;j++) if(flags[j]) freeIdx.push(j);
@@ -2637,28 +2686,45 @@ function* levenbergMarquardt(initFull,dd,{maxIter=200,tol=1e-8,lambda0=1e-3,lamb
     const flags=getFreeFlags(),rvStd=rvStdFromData(dd);
     const{scales}=paramScales(initFull,dd,rvStd),freeScales=scales.filter((_,j)=>flags[j]);
     const obj=full=>negLogLike(clampFull(full),dd);
-    let full=clampFull([...initFull]),lam=lambda0,c=obj(full),lastH=null;
+    let full=clampFull([...initFull]),lam=lambda0,c=obj(full);
     for(let iter=0;iter<maxIter;iter++){
         if(fitCancelRequested) break;
         yield{full,cost:c};
         const g=negLogLikeGradient(full,flags,freeScales,dd);
-        const H=negLogLikeHessian(full,flags,freeScales,dd);
+        const H=negLogLikeGaussNewtonHessian(full,flags,freeScales,dd); // cheap O(nFree) approximation, not the exact O(nFree^2) Hessian
         const diag=H.map((row,j)=>Math.abs(row[j])||1);
         const A=H.map((row,j)=>{ const a=Array.from(row); a[j]+=lam*diag[j]; return a; });
-        const dp=solveLinear(A,Array.from(g).map(v=>-v));
+        let dp=solveLinear(A,Array.from(g).map(v=>-v));
         if(!dp){ lam=Math.min(lam*lambdaUp,1e12); continue; }
+        // Trust-region-style step limiting for eccentricity: a single Gauss-Newton/LM
+        // step can otherwise jump e by an almost unbounded amount (clampFull only
+        // clips the *result* to [0,0.99] afterwards, it doesn't limit the step size
+        // itself), which can slam e against its boundary before the local linear
+        // approximation has had a chance to be re-evaluated. If any e-component of dp
+        // exceeds MAX_E_STEP, the *entire* step vector is uniformly rescaled (not just
+        // e in isolation) so all parameters move together consistently in the same
+        // direction, just a shorter distance - exactly like a smaller LM step would.
+        const MAX_E_STEP=0.1;
+        { let fi=0,scaleFactor=1;
+          for(let j=0;j<full.length;j++){ if(!flags[j]) continue; if(j%5===2&&Math.abs(dp[fi])>MAX_E_STEP) scaleFactor=Math.min(scaleFactor,MAX_E_STEP/Math.abs(dp[fi])); fi++; }
+          if(scaleFactor<1) dp=dp.map(v=>v*scaleFactor);
+        }
         const fullNew=clampFull([...full]); let fi=0;
         for(let j=0;j<full.length;j++) if(flags[j]) fullNew[j]+=dp[fi++];
         const cNew=obj(fullNew);
         if(cNew<c){
-            full=fullNew; c=cNew; lam=Math.max(lam*lambdaDn,1e-14); lastH=H;
+            full=fullNew; c=cNew; lam=Math.max(lam*lambdaDn,1e-14);
             let maxRelStep=0;
             for(let i=0;i<dp.length;i++){ const sc=freeScales[i]||1e-8; const rel=Math.abs(dp[i])/sc; if(rel>maxRelStep) maxRelStep=rel; }
             if(maxRelStep<tol) break;
         }
         else{ lam=Math.min(lam*lambdaUp,1e12); if(lam>1e11) break; }
     }
-    full._hessian=lastH; return clampFull(full);
+    // No full._hessian stored here anymore: it would be the cheap Gauss-Newton
+    // approximation, not suitable for uncertainty estimates. estimateErrors() always
+    // computes the exact finite-difference Hessian itself instead (see below) - a
+    // one-time cost after the fit has already converged, not per iteration.
+    return clampFull(full);
 }
 function* nelderMead(initFull,dd,{maxIter=30000,tol=1e-8}={}){
     const flags=getFreeFlags(),full0=[...initFull];
@@ -2742,7 +2808,7 @@ function estimateErrors(bestFull,dd){
     const residuals=dd.flatMap(({ts,rvs,dsIdx})=>ts.map((t,i)=>rvs[i]-rvModelP(t,bestFull,dsIdx)));
     const resStd=std(residuals)||1;
     const{scales}=paramScales(bestFull,dd,resStd),freeScales=scales.filter((_,j)=>flags[j]);
-    let H=bestFull._hessian||null; if(!H) H=negLogLikeHessian(bestFull,flags,freeScales,dd);
+    const H=negLogLikeHessian(bestFull,flags,freeScales,dd); // exact Hessian, computed once here for correct uncertainties (LM itself now only uses the cheap Gauss-Newton approximation)
     const inv=invertMatrix(Array.from(H,r=>Array.from(r))); if(!inv) return null;
     const sigmasFree=inv.map((row,j)=>Math.sqrt(Math.max(0,row[j])));
     const sigmasFull=new Float64Array(nFull); let fi=0;
