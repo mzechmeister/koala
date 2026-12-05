@@ -2483,7 +2483,14 @@ function parseDatasetMs(id){
 function buildDatasetsData(){ return datasets.flatMap((ds,idx)=>{ if(!getChecked(`dsActive_${ds.id}`,true)) return []; const d=parseDatasetMs(ds.id); return d&&(d.ts.length||d.clipped.ts.length)?[{...d,dsIdx:idx,dsId:ds.id}]:[]; }); }
 
 function solveKepler(M,e,tol=1e-9){ let E=M; for(let i=0;i<100;i++){ const dE=(M-E+e*Math.sin(E))/(1-e*Math.cos(E)); E+=dE; if(Math.abs(dE)<tol) break; } return E; }
+// Counted here (not in rvModelP) so the debug counter reflects *all* actual Keplerian
+// evaluations, including the ones made directly by the base-contribution cache
+// (computeBaseContributions/weightedResidualsFromBase) during fitting - otherwise the
+// counter would silently under-report whenever that cached path is used, since most
+// of a fit's actual work happens there rather than through rvModelP itself.
 function keplerianRV(t,P,K,e,omega,t0){
+    rvModelCallCount++;
+    if(rvModelCallCount%1000===0) el('rvModelCallCount').textContent=rvModelCallCount.toLocaleString();
     if(K===0||P<=0) return 0;
     const M=wrapTo(2*Math.PI*(t-t0)/P,2*Math.PI);
     const E=solveKepler(M,e);
@@ -2491,8 +2498,6 @@ function keplerianRV(t,P,K,e,omega,t0){
     return K*(Math.cos(nu+omega)+e*Math.cos(omega));
 }
 function rvModelP(t,p,dsIdx=0){
-    rvModelCallCount++;
-    if(rvModelCallCount%1000===0) el('rvModelCallCount').textContent=rvModelCallCount.toLocaleString();
     const nPl=planets.length,gamma=p[gammaOffset()+dsIdx]||0;
     let rv=gamma;
     for(let i=0;i<nPl;i++){ if(planets[i].active===false) continue; rv+=keplerianRV(t,p[i*5],p[i*5+1],p[i*5+2],p[i*5+3],p[i*5+4]); }
@@ -2513,24 +2518,74 @@ function negLogLike(p,dd){
     });
     return nll/2;
 }
+// Builds the negLogLike gradient from the same cached base contributions used by the
+// Gauss-Newton Hessian (computeBaseContributions/weightedResidualsFromBase): perturbing
+// one parameter only ever changes one planet's own contribution (or none, for
+// gamma/jitter), so each finite-difference evaluation here reuses every other planet's
+// precomputed contribution instead of re-summing all planets from scratch. This mirrors
+// the weighted-residual cost function exactly (same res/sigma terms, just summed and
+// squared instead of used as Jacobian rows), since negLogLike = sum(res^2/sig2)/2 and a
+// log(sig2) term that does not depend on the planet parameters being perturbed here.
+function negLogLikeFromWeightedResiduals(wr,full,dd){
+    let nll=0,i=0;
+    dd.forEach(({ts,errs,dsIdx})=>{
+        const s=Math.max(0,full[jitterOffset()+dsIdx]||0);
+        for(let k=0;k<ts.length;k++){ const sig2=Math.max(errs[k]**2+s,1e-20); nll+=wr[i]*wr[i]+Math.log(sig2); i++; }
+    });
+    return nll/2;
+}
 function negLogLikeGradient(full,flags,freeScales,dd){
-    const EPS13=Math.pow(2.22e-16,1/3),g=new Float64Array(freeScales.length); let fi=0;
-    for(let j=0;j<full.length;j++){ if(!flags[j]) continue; const h=Math.max(freeScales[fi]*EPS13,1e-10); const pf=clampFull([...full]); pf[j]+=h; const pb=clampFull([...full]); pb[j]-=h; const hEff=(pf[j]-pb[j])/2||h; g[fi]=(negLogLike(pf,dd)-negLogLike(pb,dd))/(2*hEff); fi++; }
+    const EPS13=Math.pow(2.22e-16,1/3),g=new Float64Array(freeScales.length),nPlanetP=nPlanetParams();
+    const base=computeBaseContributions(full,dd);
+    let fi=0;
+    for(let j=0;j<full.length;j++){
+        if(!flags[j]) continue;
+        const h=Math.max(freeScales[fi]*EPS13,1e-10);
+        const pf=clampFull([...full]); pf[j]+=h;
+        const pb=clampFull([...full]); pb[j]-=h;
+        const hEff=(pf[j]-pb[j])/2||h;
+        const planetIdx=j<nPlanetP?Math.floor(j/5):null;
+        const nllf=negLogLikeFromWeightedResiduals(weightedResidualsFromBase(base,pf,dd,planetIdx),pf,dd);
+        const nllb=negLogLikeFromWeightedResiduals(weightedResidualsFromBase(base,pb,dd,planetIdx),pb,dd);
+        g[fi]=(nllf-nllb)/(2*hEff); fi++;
+    }
     return g;
 }
 
-// Returns the per-point weighted residual (res/sigma), concatenated across all
-// datasets in the same order used elsewhere. This is the building block for the
-// Gauss-Newton Hessian approximation below.
-function computeWeightedResiduals(full,dd){
-    const jOff=jitterOffset(),out=[];
-    dd.forEach(({ts,rvs,errs,dsIdx})=>{
-        const s=Math.max(0,full[jOff+dsIdx]||0);
-        ts.forEach((t,i)=>{
-            const res=rvs[i]-rvModelP(t,full,dsIdx);
-            const sig2=Math.max(errs[i]**2+s,1e-20);
+// Precomputes each active planet's own Keplerian RV contribution (before summing with
+// gamma) for every data point, for a given parameter vector. Perturbing a single
+// planet's P/K/e/omega/t0 only ever changes *that* planet's own contribution - every
+// other planet is completely unaffected - so the Jacobian build below can reuse this
+// base computation and only recompute the one affected planet's contribution per
+// column, instead of re-summing every planet from scratch each time.
+function computeBaseContributions(full,dd){
+    return dd.map(({ts})=>planets.map((pl,i)=>{
+        if(pl.active===false) return null;
+        const b=i*5,arr=new Float64Array(ts.length);
+        for(let k=0;k<ts.length;k++) arr[k]=keplerianRV(ts[k],full[b],full[b+1],full[b+2],full[b+3],full[b+4]);
+        return arr;
+    }));
+}
+// Rebuilds weighted residuals (res/sigma) from the cached base contributions. If
+// overridePlanetIdx is given, that one planet's contribution is recomputed fresh from
+// `full` instead of reused from base - every other planet is reused unchanged, and
+// gamma/jitter are always read directly from `full` itself (no caching needed there:
+// gamma is a plain additive offset and jitter only affects the weighting, neither
+// requires solving the Kepler equation). No per-parameter-type special-casing - just
+// "is this a planet parameter, and if so, which planet changed".
+function weightedResidualsFromBase(baseContribs,full,dd,overridePlanetIdx){
+    const jOff=jitterOffset(),b=overridePlanetIdx!=null?overridePlanetIdx*5:null,out=[];
+    dd.forEach(({ts,rvs,errs,dsIdx},di)=>{
+        const planetVals=baseContribs[di],gamma=full[gammaOffset()+dsIdx]||0,s=Math.max(0,full[jOff+dsIdx]||0);
+        for(let k=0;k<ts.length;k++){
+            let total=gamma;
+            for(let i=0;i<planetVals.length;i++){
+                if(!planetVals[i]) continue;
+                total += (i===overridePlanetIdx) ? keplerianRV(ts[k],full[b],full[b+1],full[b+2],full[b+3],full[b+4]) : planetVals[i][k];
+            }
+            const res=rvs[k]-total,sig2=Math.max(errs[k]**2+s,1e-20);
             out.push(res/Math.sqrt(sig2));
-        });
+        }
     });
     return out;
 }
@@ -2538,23 +2593,26 @@ function computeWeightedResiduals(full,dd){
 // residuals w.r.t. the free parameters. This is the standard, much cheaper
 // alternative to a full finite-difference Hessian for least-squares-like problems:
 // building J costs O(nFree) model evaluations (one parameter perturbed at a time,
-// like the gradient), and J^T J itself is pure arithmetic (no further model
-// evaluations) - versus the O(nFree^2) model evaluations the exact finite-difference
-// Hessian needs for its cross (off-diagonal) terms. Used only inside the LM loop,
-// where speed matters far more than the small accuracy loss from neglecting the
-// curvature of the log(sigma^2) jitter term. The exact Hessian (below) is still used
-// once, after the fit converges, for the actual uncertainty estimates.
+// like the gradient) instead of the O(nFree^2) the exact Hessian needs for its cross
+// (off-diagonal) terms - and, via computeBaseContributions/weightedResidualsFromBase
+// above, each of those O(nFree) evaluations itself only recomputes the one affected
+// planet's contribution rather than re-summing every planet from scratch. Used only
+// inside the LM loop, where speed matters far more than the small accuracy loss from
+// neglecting the curvature of the log(sigma^2) jitter term. The exact Hessian (below)
+// is still used once, after the fit converges, for the actual uncertainty estimates.
 function negLogLikeGaussNewtonHessian(full,flags,freeScales,dd){
     const EPS13=Math.pow(2.22e-16,1/3);
     const freeIdx=[]; for(let j=0;j<full.length;j++) if(flags[j]) freeIdx.push(j);
-    const nFree=freeIdx.length,n=dd.reduce((s,d)=>s+d.ts.length,0);
+    const nFree=freeIdx.length,n=dd.reduce((s,d)=>s+d.ts.length,0),nPlanetP=nPlanetParams();
+    const base=computeBaseContributions(full,dd);
     const J=Array.from({length:nFree},()=>new Float64Array(n));
     freeIdx.forEach((j,fi)=>{
         const h=Math.max(freeScales[fi]*EPS13,1e-10);
         const pf=clampFull([...full]); pf[j]+=h;
         const pb=clampFull([...full]); pb[j]-=h;
         const hEff=(pf[j]-pb[j])/2||h;
-        const rf=computeWeightedResiduals(pf,dd),rb=computeWeightedResiduals(pb,dd);
+        const planetIdx=j<nPlanetP?Math.floor(j/5):null;
+        const rf=weightedResidualsFromBase(base,pf,dd,planetIdx),rb=weightedResidualsFromBase(base,pb,dd,planetIdx);
         for(let i=0;i<n;i++) J[fi][i]=(rf[i]-rb[i])/(2*hEff);
     });
     const H=Array.from({length:nFree},()=>new Float64Array(nFree));
@@ -3137,6 +3195,7 @@ function doFit(){
         }
     });
     fitCancelRequested=false; fitRunning=true; setFitBtnsMode(true);
+    const fitStartTime=performance.now();
     setTimeout(async()=>{
         try{
             const gen=runFit(initP,dd,algo);
@@ -3163,8 +3222,9 @@ function doFit(){
             const{rms,wrms,chi2,chi2red}=displayFitStats(fitted,dd);
             const KU=getKUnit();
             el('rvModelCallCount').textContent=rvModelCallCount.toLocaleString();
+            const elapsedS=((performance.now()-fitStartTime)/1000).toFixed(2);
             const prefix=cancelled?'⏹ Cancelled':'✅';
-            showMsg(`${prefix} [${algoNames[algo]}, ${nPlStr}]  RMS=${fmtSig3(fromMs(rms,KU))} ${KU}  wRMS=${fmtSig3(fromMs(wrms,KU))} ${KU}  χ²=${chi2.toFixed(1)}  χ²_red=${chi2red.toFixed(3)}`,true);
+            showMsg(`${prefix} [${algoNames[algo]}, ${nPlStr}]  ⏱ ${elapsedS}s  (${rvModelCallCount.toLocaleString()} calls)  RMS=${fmtSig3(fromMs(rms,KU))} ${KU}  wRMS=${fmtSig3(fromMs(wrms,KU))} ${KU}  χ²=${chi2.toFixed(1)}  χ²_red=${chi2red.toFixed(3)}`,true);
         }catch(err){ showMsg('❌ Fit failed: '+err.message,false); }
         finally{ fitRunning=false; fitCancelRequested=false; setFitBtnsMode(false); }
     },50);
