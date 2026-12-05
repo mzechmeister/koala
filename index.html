@@ -525,13 +525,6 @@
                 <div id="fitStatsTable"></div>
             </div>
 
-            <div class="stats-group inset-box" style="opacity:.45;">
-                <div class="stats-group-title">Debug</div>
-                <div class="derived-row">
-                    <span class="d-label">rvModelP calls</span>
-                    <span class="d-val sm" id="rvModelCallCount" style="color:var(--text2);font-size:12px;">0</span>
-                </div>
-            </div>
             <div class="section-sep"></div>
             <div class="fit-algo-row">
                 <label for="fitAlgo">Fit algorithm</label>
@@ -540,6 +533,22 @@
                     <option value="nelder-mead">Nelder-Mead</option>
                     <option value="diff-evol">Differential Evolution</option>
                 </select>
+            </div>
+
+            <div class="stats-group inset-box" style="opacity:.45;">
+                <div class="stats-group-title">Debug</div>
+                <div class="derived-row">
+                    <span class="d-label">Kepler evals</span>
+                    <span class="d-val sm" id="rvModelCallCount" style="color:var(--text2);font-size:12px;">0</span>
+                </div>
+                <div class="derived-row">
+                    <span class="d-label">last fit duration</span>
+                    <span class="d-val sm" id="lastFitDuration" style="color:var(--text2);font-size:12px;">—</span>
+                </div>
+                <div class="derived-row">
+                    <span class="d-label">calls/sec</span>
+                    <span class="d-val sm" id="lastFitCallsPerSec" style="color:var(--text2);font-size:12px;">—</span>
+                </div>
             </div>
         </div>
         <div class="btn-row">
@@ -3222,9 +3231,14 @@ function doFit(){
             const{rms,wrms,chi2,chi2red}=displayFitStats(fitted,dd);
             const KU=getKUnit();
             el('rvModelCallCount').textContent=rvModelCallCount.toLocaleString();
-            const elapsedS=((performance.now()-fitStartTime)/1000).toFixed(2);
+            const elapsedS=((performance.now()-fitStartTime)/1000);
+            // Fit duration/speed are runtime diagnostics, not fit-quality metrics, so
+            // they live in the Debug panel (updated once per fit) rather than mixed
+            // into the Fit quality table or repeated in the transient status message.
+            el('lastFitDuration').textContent=`${elapsedS.toFixed(2)} s`;
+            el('lastFitCallsPerSec').textContent=elapsedS>0?Math.round(rvModelCallCount/elapsedS).toLocaleString()+' /s':'—';
             const prefix=cancelled?'⏹ Cancelled':'✅';
-            showMsg(`${prefix} [${algoNames[algo]}, ${nPlStr}]  ⏱ ${elapsedS}s  (${rvModelCallCount.toLocaleString()} calls)  RMS=${fmtSig3(fromMs(rms,KU))} ${KU}  wRMS=${fmtSig3(fromMs(wrms,KU))} ${KU}  χ²=${chi2.toFixed(1)}  χ²_red=${chi2red.toFixed(3)}`,true);
+            showMsg(`${prefix} [${algoNames[algo]}, ${nPlStr}]  ⏱ ${elapsedS.toFixed(2)}s  RMS=${fmtSig3(fromMs(rms,KU))} ${KU}  wRMS=${fmtSig3(fromMs(wrms,KU))} ${KU}  χ²=${chi2.toFixed(1)}  χ²_red=${chi2red.toFixed(3)}`,true);
         }catch(err){ showMsg('❌ Fit failed: '+err.message,false); }
         finally{ fitRunning=false; fitCancelRequested=false; setFitBtnsMode(false); }
     },50);
