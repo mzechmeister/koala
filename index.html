@@ -2802,17 +2802,23 @@ function* levenbergMarquardt(initFull,dd,{maxIter=200,tol=1e-8,lambda0=1e-3,lamb
         const A=H.map((row,j)=>{ const a=Array.from(row); a[j]+=lam*diag[j]; return a; });
         let dp=solveLinear(A,Array.from(g).map(v=>-v));
         if(!dp){ lam=Math.min(lam*lambdaUp,1e12); continue; }
-        // Trust-region-style step limiting for eccentricity: a single Gauss-Newton/LM
-        // step can otherwise jump e by an almost unbounded amount (clampFull only
-        // clips the *result* to [0,0.99] afterwards, it doesn't limit the step size
-        // itself), which can slam e against its boundary before the local linear
-        // approximation has had a chance to be re-evaluated. If any e-component of dp
-        // exceeds MAX_E_STEP, the *entire* step vector is uniformly rescaled (not just
-        // e in isolation) so all parameters move together consistently in the same
-        // direction, just a shorter distance - exactly like a smaller LM step would.
-        const MAX_E_STEP=0.1;
+        // Trust-region-style step limiting for eccentricity AND argument of periastron:
+        // a single Gauss-Newton/LM step can otherwise jump either by an almost
+        // unbounded amount (clampFull only clips the *result* to [0,0.99]/wraps omega
+        // afterwards, it doesn't limit the step size itself). Capping only e while
+        // leaving omega's step untouched was inconsistent (omega could still jump
+        // >100°), so both are checked together: whichever is exceeded most determines
+        // one shared scale factor, applied to the *entire* step vector so all
+        // parameters move together consistently in the same direction, just a shorter
+        // distance - exactly like a smaller LM step would.
+        const MAX_E_STEP=0.1,MAX_OMEGA_STEP=Math.PI/4; // 45°
         { let fi=0,scaleFactor=1;
-          for(let j=0;j<full.length;j++){ if(!flags[j]) continue; if(j%5===2&&Math.abs(dp[fi])>MAX_E_STEP) scaleFactor=Math.min(scaleFactor,MAX_E_STEP/Math.abs(dp[fi])); fi++; }
+          for(let j=0;j<full.length;j++){
+              if(!flags[j]) continue;
+              if(j%5===2&&Math.abs(dp[fi])>MAX_E_STEP) scaleFactor=Math.min(scaleFactor,MAX_E_STEP/Math.abs(dp[fi]));
+              if(j%5===3&&Math.abs(dp[fi])>MAX_OMEGA_STEP) scaleFactor=Math.min(scaleFactor,MAX_OMEGA_STEP/Math.abs(dp[fi]));
+              fi++;
+          }
           if(scaleFactor<1) dp=dp.map(v=>v*scaleFactor);
         }
         const fullNew=clampFull([...full]); let fi=0;
