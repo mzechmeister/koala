@@ -1450,10 +1450,17 @@ function renderGLSSlot(sid){
 function applyGLSSuggestionsToPlaceholders(sid){
     const slot=panels.find(p=>p.sid===sid&&p.type==='gls'); if(!slot||!slot._cache||slot._cache.peakIdx==null) return;
     const period=slot._cache.periods[slot._cache.peakIdx];
+    const dd=buildDatasetsData(),p=dd.length?getFullParamVector():null;
     let changed=false;
     planets.forEach(pl=>{
         if(!pl.isPlaceholder) return;
         pl.P=period; pl.active=false; pl.suggested=true; pl.isPlaceholder=false;
+        // Same reasoning as addPlanet's circular fit: an arbitrary K/t0 guess can end
+        // up anti-phase with the real signal, making the GLS power at this period
+        // look like it *increases* once the (still inactive, suggested) planet would
+        // be subtracted - fitting K/t0 exactly from the data avoids that.
+        const circFit=p?fitCircularKT0(period,dd,p):null;
+        if(circFit){ pl.K_ms=circFit.K; pl.t0=circFit.t0; }
         syncPlanetToDOM(pl); changed=true;
     });
     if(changed){ rebuildPlanetGrid(); rebuildGLSSubtractRows(); rebuildFoldSelects(); }
@@ -1874,6 +1881,31 @@ function switchPlanetTab(pid){
     layoutPlanetGrid(mode,focusPid);
 }
 
+// Analytic (non-iterative) least-squares fit of a circular (e=0) sinusoid
+//   y = A*cos(2*pi*t/P) + B*sin(2*pi*t/P)
+// to the current residual RV (data minus gamma minus all other active planets) at a
+// given period P - the same linear system GLS itself solves internally per frequency,
+// just done once here for the chosen P. Starting a new planet with a guessed K=1 and
+// an arbitrary t0 can be anti-phase with the real signal: "subtracting" it from the
+// data can then *increase* the GLS power at P instead of removing it. This exact 2x2
+// solve removes the correct amplitude and phase immediately, no iteration needed.
+function fitCircularKT0(P,dd,p){
+    let Scc=0,Sss=0,Scs=0,Syc=0,Sys=0;
+    dd.forEach(({ts,rvs,errs,dsIdx})=>{
+        const gamma=p[gammaOffset()+dsIdx]||0;
+        for(let i=0;i<ts.length;i++){
+            let y=rvs[i]-gamma;
+            planets.forEach((pl,pi)=>{ if(pl.active===false) return; y-=keplerianRV(ts[i],p[pi*5],p[pi*5+1],p[pi*5+2],p[pi*5+3],p[pi*5+4]); });
+            const w=errs[i]>0?1/(errs[i]*errs[i]):1;
+            const om=2*Math.PI*ts[i]/P,c=Math.cos(om),s=Math.sin(om);
+            Scc+=w*c*c; Sss+=w*s*s; Scs+=w*c*s; Syc+=w*y*c; Sys+=w*y*s;
+        }
+    });
+    const sol=solveLinear([[Scc,Scs],[Scs,Sss]],[Syc,Sys]); if(!sol) return null;
+    const[A,B]=sol,K=Math.sqrt(A*A+B*B); if(K<1e-12) return null;
+    return{K,t0:wrapTo(Math.atan2(B,A)*P/(2*Math.PI),P)};
+}
+
 function addPlanet(opts={}){
     // If there's still an unconfirmed GLS suggestion (💡 lamp), reuse it instead of
     // creating a redundant extra placeholder planet:
@@ -1904,15 +1936,21 @@ function addPlanet(opts={}){
     const glsSlots=panels.filter(p => p.type==='gls' && p._cache?.peakIdx!=null);
     const glsSlot=glsSlots.length ? glsSlots[glsSlots.length-1] : null;
     const glsPeriod=glsSlot?._cache?.periods?.[glsSlot._cache.peakIdx];
+    const guessP=opts.P ?? glsPeriod ?? Math.max(tSpan/4, 5);
+
+    // If neither K nor t0 was explicitly given, derive both from an exact linear fit
+    // at guessP instead of using arbitrary defaults (see fitCircularKT0 above).
+    const dd=buildDatasetsData();
+    const circFit=(dd.length&&opts.K_ms==null&&opts.K==null&&opts.t0==null)?fitCircularKT0(guessP,dd,getFullParamVector()):null;
 
     const pl={
         pid,
         name: opts.name ?? defaultPlanetName(i),
-        P: opts.P ?? glsPeriod ?? Math.max(tSpan/4, 5),
-        K_ms: opts.K_ms ?? toMs(opts.K ?? 1, KU),
+        P: guessP,
+        K_ms: opts.K_ms ?? (circFit ? circFit.K : toMs(opts.K ?? 1, KU)),
         e: opts.e ?? 0,
         omega_deg: opts.omega_deg ?? 0,
-        t0: opts.t0 ?? (glsPeriod ? wrapTo(tMean, glsPeriod) : tMean),
+        t0: opts.t0 ?? (circFit ? circFit.t0 : (glsPeriod ? wrapTo(tMean, glsPeriod) : tMean)),
         fitP:opts.fitP??true,fitK:opts.fitK??true,fitE:opts.fitE??true,
         fitOmega:opts.fitOmega??true,fitT0:opts.fitT0??true,
         active:opts.active??true,glsSubtract:opts.glsSubtract??true,color:col,
